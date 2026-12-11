@@ -1,10 +1,4 @@
-# data/ (not tracked by git)
+OSM extracts, generated worlds and run logs (not tracked).
 
-Rendered images, rosbags, detection caches and model weights live here locally
-or on lab storage. Git tracks only manifests and this file.
-
-Every dataset version needs a manifest (in `docs/` or `configs/`) recording:
-scenario seed, world/layout, target assets, camera settings, occlusion schedule,
-blur setting, split (train / val / test), and annotation version.
-
-Rule: whole flights are assigned to one split. Never split adjacent frames.
+`data/detect/` holds the detection benchmark's dataset (downloaded automatically by
+`detectbench.dataset`, or a manual COCO-formatted drop-in — see `docs/detect_bench.md`).
