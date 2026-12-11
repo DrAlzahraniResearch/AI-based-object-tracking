@@ -47,6 +47,11 @@ ap.add_argument("--admit-all", action="store_true",
 ap.add_argument("--missions", type=int, help="px4, px4gz: number of vehicles/missions (overrides config)")
 ap.add_argument("--speed", type=float, help="px4, px4gz: simulation speed factor (overrides config)")
 ap.add_argument("--gz-gui", action="store_true", help="px4gz: also open the Gazebo GUI")
+ap.add_argument("--cesium", action="store_true",
+                help="serve the live twin to a CesiumJS page (http://localhost:8080, ws 8765; needs CESIUM_ION_TOKEN, "
+                     "requirements-cesium.txt; Docker: publish ports 8080 and 8765 and use --cesium-host 0.0.0.0)")
+ap.add_argument("--cesium-host", default="127.0.0.1")
+ap.add_argument("--cesium-ports", nargs=2, type=int, default=[8080, 8765], metavar=("HTTP", "WS"))
 ap.add_argument("--gz-publish", action="store_true",
                 help="publish the twin live on the gz topic /swarm/twin (scripts/gz_view.py --live)")
 ap.add_argument("--pace", type=float,
@@ -59,6 +64,15 @@ ap.add_argument("--reserve-fallback", action="store_true",
 ap.add_argument("--approach-fix", action="store_true", help="route inbound flights via approach fixes even with --hubs off")
 ap.add_argument("--pad-spacing", type=float, help="override every hub's pad spacing (m)")
 ap.add_argument("--prior", type=Path, help="report.json of an earlier twin run: start from its calibrated model")
+ap.add_argument("--wind", type=float, metavar="M/S", help="px4gz: mean wind speed (Gazebo WindEffects), with gusts")
+ap.add_argument("--wind-from", type=float, default=None, metavar="DEG",
+                help="px4gz: compass bearing the wind blows FROM (default 270 = from the west)")
+ap.add_argument("--wind-gust", type=float, default=None, help="px4gz: gust amplitude as a fraction of the speed (default 0.2)")
+ap.add_argument("--wind-scale", type=float, default=None,
+                help="px4gz: Gazebo force_approximation_scaling_factor (default 1; raise it if the wind barely acts)")
+ap.add_argument("--fault", action="append", default=[], metavar="KIND:VID:T[:VALUE]",
+                help="px4, px4gz: inject a fault in flight. slow:1:100:6 caps vehicle 1 to 6 m/s at plant time 100 s; "
+                     "motor_off:1:120[:MOTOR] stops a motor (the vehicle will probably be lost). Repeatable.")
 ap.add_argument("--tag", default="")
 ap.add_argument("--out", type=Path, default=ROOT / "runs_twin")
 args = ap.parse_args()
@@ -120,6 +134,7 @@ rates = {k: v * args.rate_scale for k, v in cfg["demand_per_hour"].items()}
 requests = generate_missions(air, rates, cfg["duration_s"], seed, rp)
 
 plant_name = args.plant
+wind, faults = None, []          # px4 / px4gz disturbances (set below)
 if args.plant == "tier_a":
     pp = PlantParams(**{k: (tuple(v) if k == "faults" else v) for k, v in (tcfg.get("plant_tier_a") or {}).items()})
     if args.no_faults:
@@ -136,16 +151,38 @@ elif args.plant in ("px4", "px4gz"):
         m.release_t = pc.get("first_release_s", 5.0) + i * pc.get("stagger_s", 20)
     requests = picked
     speed = args.speed or pc.get("speed_factor", 1)
+    wind = dict(pc.get("wind") or {})
+    if args.wind is not None:
+        wind["speed"] = args.wind
+    for key, val in (("from_deg", args.wind_from), ("gust", args.wind_gust), ("scale", args.wind_scale)):
+        if val is not None:
+            wind[key] = val
+    wind = wind if wind.get("speed") else None
+    faults = [dict(f) for f in (pc.get("faults") or [])]
+    for spec in args.fault:
+        parts = spec.split(":")
+        if len(parts) < 3 or parts[0] not in ("slow", "motor_off"):
+            ap.error(f"--fault {spec!r}: expected slow:VID:T:SPEED or motor_off:VID:T[:MOTOR]")
+        f = {"kind": parts[0], "vid": int(parts[1]), "t": float(parts[2])}
+        if parts[0] == "slow":
+            if len(parts) < 4:
+                ap.error("--fault slow needs a speed: slow:VID:T:SPEED")
+            f["v_xy_max"] = float(parts[3])
+        elif len(parts) > 3:
+            f["motor"] = int(parts[3])
+        faults.append(f)
+    if args.plant == "px4" and wind:
+        ap.error("--wind needs --plant px4gz (the SIH plant has no wind)")
     if args.plant == "px4":
         from swarm_sim.twin.px4 import Px4Plant
         plant = Px4Plant(len(requests), vp_cfg, sp, speed_factor=speed,
-                         rate_hz=pc.get("rate_hz", 10), setpoint_hz=pc.get("setpoint_hz", 20))
+                         rate_hz=pc.get("rate_hz", 10), setpoint_hz=pc.get("setpoint_hz", 20), faults=faults)
     else:
         from swarm_sim.twin.px4_gz import Px4GzPlant
         plant = Px4GzPlant(requests, air, vp_cfg, sp, speed_factor=speed, rate_hz=pc.get("rate_hz", 10),
                            setpoint_hz=pc.get("setpoint_hz", 20), model=pc.get("model", "gz_x500"),
                            spawn_lead_s=pc.get("spawn_lead_s", 45), pad_clear_m=pc.get("pad_clear_m", 4.0),
-                           gui=args.gz_gui)
+                           gui=args.gz_gui, wind=wind, faults=faults)
     plant.t_end = max(m.release_t for m in requests) + 1.0
     max_t = 3600.0
 else:
@@ -153,7 +190,8 @@ else:
     for _topic, _t, msg in read_log(args.replay, ["/twin/telemetry"]):
         for s in msg["samples"]:
             frames.setdefault(s["t"], []).append(Telemetry(s["vid"], s["t"], np.array(s["pos"]), np.array(s["vel"]),
-                                                           s["state"], s["wp_idx"], s["hold_until"], s.get("route_ver", 1)))
+                                                           s["state"], s["wp_idx"], s["hold_until"], s.get("route_ver", 1),
+                                                           np.array(s["lean"]) if "lean" in s else None))
     plant = ReplayPlant(sorted(frames.items()), sp.dt)
     tp = replace(tp, replan=False)                 # shadow mode: the past cannot be changed
     max_t = max(frames) + 1.0
@@ -162,7 +200,9 @@ mode = "-".join(x for x, on in (("open", args.no_replan and args.no_calibrate), 
                                   ("nocal", args.no_calibrate and not args.no_replan), ("admitall", args.admit_all),
                                   (args.policy, args.policy != "orca"), ("hubseq", hub_mode == "sequence"),
                                   ("hubres", hub_mode == "reserve"), ("fb", args.reserve_fallback), ("fix", args.approach_fix and not hub_seq),
-                                  (f"pads{pad_spacing:g}" if pad_spacing else "", bool(pad_spacing))) if on)
+                                  (f"pads{pad_spacing:g}" if pad_spacing else "", bool(pad_spacing)),
+                                  (f"wind{wind['speed']:g}" if wind else "", bool(wind)),
+                                  ("fault", bool(faults))) if on)
 name = (f"{air.name}_{plant_name}{('-' + mode) if mode else ''}_s{seed}_x{args.rate_scale:g}"
         f"{('_' + args.tag) if args.tag else ''}")
 out = args.out / name
@@ -184,6 +224,14 @@ if args.gz_publish:
     _gz = Gz(air.name)
     log.taps.append(GzLiveTap(lambda data: _gz.publish_string(TOPIC, data), twin))
     print(f"publishing the twin on gz topic {TOPIC} (scripts/gz_view.py --live --world {args.world})")
+if args.cesium:
+    from swarm_sim.cesium.server import CesiumTap, start_live_thread, start_page_server
+    from swarm_sim.viz.scene import Scene
+    _tap = CesiumTap(twin)
+    log.taps.append(_tap)
+    start_page_server(args.cesium_host, args.cesium_ports[0], args.cesium_ports[1])
+    start_live_thread(Scene(air), _tap, args.cesium_host, args.cesium_ports[1])
+    print(f"Cesium viewer: http://127.0.0.1:{args.cesium_ports[0]}  (websocket on {args.cesium_ports[1]})")
 try:
     rep = twin.run(max_t)
 except KeyboardInterrupt:                      # Ctrl+C, or `timeout --signal=INT` (scripts/live_demo.sh)
@@ -197,6 +245,12 @@ finally:
     log.close()
     if args.plant in ("px4", "px4gz"):
         plant.close()
+        try:
+            from swarm_sim.twin.px4 import save_px4_logs
+            saved = save_px4_logs(plant.workdir, out)
+            print(f"PX4 logs: {len(saved)} file(s) kept in {out / 'px4_logs'}")
+        except Exception as e:  # noqa: BLE001 - the logs are a convenience, never a reason to fail the run
+            print(f"PX4 logs not saved: {e}")
 
 rep |= {"world": air.name, "seed": seed, "rate_scale": args.rate_scale, "policy": args.policy, "log": log.file.name,
         "mode": {"replan": tp.replan, "calibrate": tp.calibrate, "strategic": tp.strategic, "plant": plant_name,
@@ -217,9 +271,13 @@ if isinstance(plant, TierAPlant):
 elif args.plant in ("px4", "px4gz"):
     tr = np.array(plant.track) if plant.track else np.zeros((0, 5))
     np.savez_compressed(out / "truth.npz", px4_track=tr)
-    rep["plant_truth"] = {"completed": sum(s == "landed" for s in plant.state), "speed_factor": plant.speed,
+    rep["disturbances"] = {"wind": wind, "faults": plant.fault_log, "faults_not_fired": plant.faults}
+    rep["plant_truth"] = {"completed": sum(s == "landed" for s in plant.state), "lost": plant.lost,
+                          "speed_factor": plant.speed,
                           "simulator": "gazebo" if args.plant == "px4gz" else "sih",
                           "note": "Tier B truth = PX4 EKF local position at telemetry rate"}
+    from swarm_sim.twin.px4 import tilt_summary
+    rep["plant_truth"]["tilt_deg"] = tilt_summary(plant.tilt)       # a steady wind shows here even when tracking is perfect
 else:
     rep["shadow_mode_commands_ignored"] = len(plant.ignored)
 (out / "report.json").write_text(json.dumps(rep, indent=1, default=float))

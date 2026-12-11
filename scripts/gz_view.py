@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from swarm_sim.gz.view import GzView, RecordingClient, ViewOptions  # noqa: E402
-from swarm_sim.osm import Airspace, world_sdf  # noqa: E402
+from swarm_sim.osm import Airspace, imagery_path, world_sdf  # noqa: E402
 from swarm_sim.viz.scene import Scene  # noqa: E402
 
 ap = argparse.ArgumentParser()
@@ -41,6 +41,8 @@ ap.add_argument("--fps", type=float, default=10.0, help="frames per wall second 
 ap.add_argument("--start", type=float)
 ap.add_argument("--end", type=float)
 ap.add_argument("--record", type=Path, help="write an MP4 from a camera sensor (headless)")
+ap.add_argument("--frames-dir", type=Path, help="with --record: also save the frames as PNG files here (f_00001.png ..., frames.csv)")
+ap.add_argument("--frames-every", type=int, default=1, help="with --frames-dir: keep every N-th video frame")
 ap.add_argument("--camera", default="overview", help="overview | follow:<vid> | follow (first non-conforming, else first)")
 ap.add_argument("--size", default="1280x720")
 ap.add_argument("--scale", type=float, default=4.0, help="vehicle marker size, x life size")
@@ -62,6 +64,8 @@ if not args.live and args.run is None:
     ap.error("give a run directory or --live")
 if args.live and args.world is None:
     ap.error("--live needs --world")
+if args.frames_dir and not args.record:
+    ap.error("--frames-dir needs --record")
 if args.record and args.live:
     ap.error("--record replays a finished run (record live runs afterwards from their directory)")
 if args.dump and args.live:
@@ -89,7 +93,11 @@ else:
     from swarm_sim.gz import launch
     from swarm_sim.gz.transport import Gz
     if args.launch:
-        if not world_path.exists():
+        photo = imagery_path(air.name, args.world.parent if args.world else args.world_dir)
+        if photo is not None:                    # textured ground: written here, where the photo's path is valid
+            world_path = world_path.with_name("world_textured.sdf")
+            world_path.write_text(world_sdf(air, imagery=photo))
+        elif not world_path.exists():
             world_path.write_text(world_sdf(air))
         procs = launch.start(world_path, air.name, run=not args.record, gui=args.gui,
                              logdir=(args.run or Path("/tmp")) / "gz_logs" if not args.live else Path("/tmp/gz_view"))
@@ -103,7 +111,8 @@ if args.record:
     from swarm_sim.gz.record import Recorder
     w, h = (int(x) for x in args.size.split("x"))
     pos, rpy = overview_pose(air.bounds)
-    recorder = Recorder(gz, args.record, w, h, args.fps, pose=(pos, rpy))
+    recorder = Recorder(gz, args.record, w, h, args.fps, pose=(pos, rpy), frames_dir=args.frames_dir,
+                        frames_every=args.frames_every)
 
 follow_vid = None
 if args.camera.startswith("follow:"):
@@ -154,7 +163,7 @@ try:
             show_events(f)
             if recorder is not None:
                 recorder.camera(*camera_for(f))
-                if not recorder.capture():
+                if not recorder.capture(t):
                     print(f"WARNING: no camera image at t={t:.1f}; stopping")
                     break
                 done = k + 1
@@ -177,6 +186,8 @@ finally:
     if recorder is not None:
         recorder.close()
         print(f"-> {recorder.out}  ({recorder.frames} frames at {args.fps:g} fps, {args.rate:g}x)")
+        if recorder.frames_dir is not None:
+            print(f"-> {recorder.frames_dir}  ({recorder.saved} PNG frames, index frames.csv)")
     if dump is not None:
         dump.close()
         print(f"-> {args.dump}  ({n} frames)")

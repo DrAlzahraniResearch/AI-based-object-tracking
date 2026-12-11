@@ -225,23 +225,31 @@ def _ring(coords) -> list | None:
     return [[round(x, 3), round(y, 3)] for x, y in ext]
 
 
+def _req(el: ET.Element, key: str) -> str:
+    """A required XML attribute (ElementTree's .get returns str | None)."""
+    v = el.get(key)
+    if v is None:
+        raise ValueError(f"<{el.tag}> is missing attribute {key!r}")
+    return v
+
+
 def read_osm(path: Path, origin: tuple[float, float] | None = None, name: str | None = None,
              hubs: list[dict] | None = None, ceiling_m: float = 120.0) -> Airspace:
     """Parse an .osm XML file into an Airspace in a local metric frame."""
     root = ET.parse(path).getroot()
     nodes = {}
     for n in root.iter("node"):
-        nodes[int(n.get("id"))] = (float(n.get("lat")), float(n.get("lon")))
+        nodes[int(_req(n, "id"))] = (float(_req(n, "lat")), float(_req(n, "lon")))
     ways = {}
     for w in root.iter("way"):
-        refs = [int(nd.get("ref")) for nd in w.iter("nd")]
-        tags = {t.get("k"): t.get("v") for t in w.iter("tag")}
-        ways[int(w.get("id"))] = (refs, tags)
+        refs = [int(_req(nd, "ref")) for nd in w.iter("nd")]
+        tags = {t.get("k", ""): t.get("v", "") for t in w.iter("tag")}
+        ways[int(_req(w, "id"))] = (refs, tags)
     b = root.find("bounds")
     if origin is None:
         if b is not None:
-            origin = ((float(b.get("minlat")) + float(b.get("maxlat"))) / 2,
-                      (float(b.get("minlon")) + float(b.get("maxlon"))) / 2)
+            origin = ((float(_req(b, "minlat")) + float(_req(b, "maxlat"))) / 2,
+                      (float(_req(b, "minlon")) + float(_req(b, "maxlon"))) / 2)
         else:
             lats, lons = zip(*nodes.values())
             origin = (float(np.mean(lats)), float(np.mean(lons)))
@@ -274,24 +282,24 @@ def read_osm(path: Path, origin: tuple[float, float] | None = None, name: str | 
                 air.roads.append(Road(wid, [[round(x, 2), round(y, 2)] for x, y in pts], tags["highway"]))
     # multipolygon relations: outer ways only (inner courtyards are ignored -> conservative)
     for rel in root.iter("relation"):
-        tags = {t.get("k"): t.get("v") for t in rel.iter("tag")}
+        tags = {t.get("k", ""): t.get("v", "") for t in rel.iter("tag")}
         if tags.get("type") != "multipolygon" or not ("building" in tags or _is_no_fly(tags)):
             continue
         for m in rel.iter("member"):
-            if m.get("type") == "way" and m.get("role") == "outer" and int(m.get("ref")) in ways:
-                refs, _ = ways[int(m.get("ref"))]
+            if m.get("type") == "way" and m.get("role") == "outer" and int(_req(m, "ref")) in ways:
+                refs, _ = ways[int(_req(m, "ref"))]
                 ring = _ring(xy(refs)) if len(refs) >= 4 and refs[0] == refs[-1] else None
                 if not ring:
                     continue
                 if "building" in tags:
                     top, base, src = building_height(tags)
-                    air.buildings.append(Building(int(rel.get("id")), ring, round(top, 2), round(base, 2),
+                    air.buildings.append(Building(int(_req(rel, "id")), ring, round(top, 2), round(base, 2),
                                                   tags["building"], src))
                 else:
-                    air.no_fly.append(NoFly(int(rel.get("id")), ring, _is_no_fly(tags)))
+                    air.no_fly.append(NoFly(int(_req(rel, "id")), ring, _is_no_fly(tags) or ""))
     if b is not None:
-        x0, y0 = frame.to_xy(float(b.get("minlat")), float(b.get("minlon")))
-        x1, y1 = frame.to_xy(float(b.get("maxlat")), float(b.get("maxlon")))
+        x0, y0 = frame.to_xy(float(_req(b, "minlat")), float(_req(b, "minlon")))
+        x1, y1 = frame.to_xy(float(_req(b, "maxlat")), float(_req(b, "maxlon")))
         air.bounds = [round(float(x0), 2), round(float(y0), 2), round(float(x1), 2), round(float(y1), 2)]
     else:
         allxy = np.array([p for bd in air.buildings for p in bd.polygon] or [[0, 0]])
@@ -331,7 +339,7 @@ def _material(rgb, alpha=1.0):
             f"<specular>0.05 0.05 0.05 1</specular></material>{tr}")
 
 
-def _building_visual(b: Building, geometry: str) -> str:
+def _building_visual(b: Building, geometry: str, name: str | None = None) -> str:
     h = max(0.5, b.height - b.min_height)
     if geometry == "box":
         rect = Polygon(b.polygon).minimum_rotated_rectangle
@@ -347,7 +355,7 @@ def _building_visual(b: Building, geometry: str) -> str:
         pose = _pose(0, 0, b.min_height)
     shade = 0.55 + 0.25 * ((b.osm_id * 2654435761) % 1000) / 1000.0   # slight per-building variation
     return f"""
-    <model name="bldg_{b.osm_id}"><static>true</static><pose>{pose}</pose>
+    <model name="{name or f'bldg_{b.osm_id}'}"><static>true</static><pose>{pose}</pose>
       <link name="link">
         <visual name="v"><geometry>{geom}</geometry>{_material((shade, shade * 0.97, shade * 0.92))}</visual>
         <collision name="c"><geometry>{geom}</geometry></collision>
@@ -370,19 +378,80 @@ def _gz_system(name: str) -> str:
             if body else f'    <plugin filename="gz-sim-{lib}-system" name="gz::sim::systems::{name}"/>\n')
 
 
+def wind_xml(wind: dict) -> str:
+    """Gazebo WindEffects plugin plus the world's mean wind (ENU m/s), for the PX4 world.
+
+    wind: {"speed": m/s, "from_deg": compass bearing the wind blows FROM (0 = north, 90 = east),
+           "gust": fraction of the speed used as the amplitude of a slow sinusoidal gust (default 0.2),
+           "scale": force_approximation_scaling_factor (default 1)}.
+    Only links with <enable_wind> in their model are pushed (the PX4 x500 models carry it; the plant checks)."""
+    speed = float(wind["speed"])
+    to = math.radians((float(wind.get("from_deg", 270.0)) + 180.0) % 360.0)       # direction it blows TOWARD
+    ve, vn = speed * math.sin(to), speed * math.cos(to)
+    gust = float(wind.get("gust", 0.2))
+    scale = float(wind.get("scale", 1.0))
+    plugin = (
+        '    <plugin filename="gz-sim-wind-effects-system" name="gz::sim::systems::WindEffects">\n'
+        f'      <force_approximation_scaling_factor>{scale:g}</force_approximation_scaling_factor>\n'
+        '      <horizontal>\n'
+        '        <magnitude><time_for_rise>10</time_for_rise>'
+        f'<sin><amplitude_percent>{gust:g}</amplitude_percent><period>60</period></sin>'
+        '<noise type="gaussian"><mean>0</mean><stddev>0.0002</stddev></noise></magnitude>\n'
+        '        <direction><time_for_rise>30</time_for_rise>'
+        '<sin><amplitude>5</amplitude><period>20</period></sin>'
+        '<noise type="gaussian"><mean>0</mean><stddev>0.03</stddev></noise></direction>\n'
+        '      </horizontal>\n'
+        '      <vertical><noise type="gaussian"><mean>0</mean><stddev>0.03</stddev></noise></vertical>\n'
+        '    </plugin>\n')
+    return plugin + f'    <wind><linear_velocity>{ve:.4f} {vn:.4f} 0</linear_velocity></wind>\n'
+
+
+def ground_extent(air: Airspace) -> tuple[float, float, float]:
+    """(cx, cy, size) of the square ground plane in the world: the airspace bounds plus 200 m each side."""
+    xmin, ymin, xmax, ymax = air.bounds
+    return (xmin + xmax) / 2, (ymin + ymax) / 2, max(xmax - xmin, ymax - ymin) + 400
+
+
+def imagery_path(name: str, worlds_dir: str | Path | None = None) -> Path | None:
+    """data/worlds/<name>/imagery/ground.png if `scripts/fetch_imagery.py` has made it, else None."""
+    root = Path(worlds_dir) if worlds_dir else Path(__file__).resolve().parents[1] / "data/worlds"
+    p = root / name / "imagery" / "ground.png"
+    return p if p.exists() else None
+
+
+def _ground_material(imagery: str | Path | None, rgb=(0.42, 0.5, 0.35)) -> str:
+    if imagery is None:
+        return _material(rgb)
+    uri = Path(imagery).resolve().as_uri()
+    return (f"<material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0 0 0 1</specular>"
+            f"<pbr><metal><albedo_map>{uri}</albedo_map><roughness>1</roughness><metalness>0</metalness></metal></pbr>"
+            f"</material>")
+
+
 def world_sdf(air: Airspace, building_geometry: str = "polyline", road_width_m: float = 6.0,
-              max_roads: int = 2000, px4: bool = False, real_time_factor: float = 1.0) -> str:
+              max_roads: int = 2000, px4: bool = False, real_time_factor: float = 1.0,
+              imagery: str | Path | None = None, wind: dict | None = None) -> str:
     """Gazebo world. Buildings carry collision geometry so PX4 vehicles can actually hit them.
 
     px4=False: the viewing world (Jetty or Harmonic): rendering, sensors, kinematic markers (scripts/gz_view.py).
     px4=True: the Tier B world for PX4 SITL in Gazebo Harmonic (swarm_sim/twin/px4_gz.py): PX4's full system
-    list, ODE at 250 Hz (PX4's lockstep rate), the magnetic field and atmosphere its sensors read."""
-    xmin, ymin, xmax, ymax = air.bounds
-    size = max(xmax - xmin, ymax - ymin) + 400
-    cx, cy = (xmin + xmax) / 2, (ymin + ymax) / 2
+    list, ODE at 250 Hz (PX4's lockstep rate), the magnetic field and atmosphere its sensors read.
+
+    imagery: a PNG covering the ground square (`ground_extent`, north up) that textures the ground; the road strips
+    are then left out because the photo already shows the streets (`scripts/fetch_imagery.py`).
+
+    wind: px4=True only: a mean wind with gusts (see `wind_xml`); None = calm air."""
+    cx, cy, size = ground_extent(air)
     parts = []
+    seen: dict[str, int] = {}
+
+    def unique(base: str) -> str:
+        """Gazebo refuses two models with one name. OSM multipolygons give several parts the same id."""
+        k = seen.get(base, 0)
+        seen[base] = k + 1
+        return base if k == 0 else f"{base}_p{k}"
     for b in air.buildings:
-        parts.append(_building_visual(b, building_geometry))
+        parts.append(_building_visual(b, building_geometry, unique(f"bldg_{b.osm_id}")))
     n_seg = 0
     road_vis = []
     for r in air.roads:
@@ -394,7 +463,7 @@ def world_sdf(air: Airspace, building_geometry: str = "polyline", road_width_m: 
             road_vis.append(f"""
         <visual name="r{n_seg}"><pose>{_pose((x0 + x1) / 2, (y0 + y1) / 2, 0.02, math.atan2(y1 - y0, x1 - x0))}</pose>
           <geometry><box><size>{L + road_width_m * 0.5:.3f} {road_width_m} 0.02</size></box></geometry>{_material((0.25, 0.25, 0.27))}</visual>""")
-    if road_vis:
+    if road_vis and imagery is None:
         parts.append(f"""
     <model name="roads"><static>true</static><link name="link">{''.join(road_vis)}
       </link></model>""")
@@ -411,7 +480,7 @@ def world_sdf(air: Airspace, building_geometry: str = "polyline", road_width_m: 
         pts = "".join(f"<point>{x:.3f} {y:.3f}</point>" for x, y in n.polygon[:-1])
         ceil = min(n.ceiling, air.ceiling_m)
         parts.append(f"""
-    <model name="nofly_{n.osm_id}"><static>true</static><pose>{_pose(0, 0, n.floor)}</pose>
+    <model name="{unique(f'nofly_{n.osm_id}')}"><static>true</static><pose>{_pose(0, 0, n.floor)}</pose>
       <link name="link"><visual name="v"><geometry><polyline>{pts}<height>{ceil - n.floor:.1f}</height></polyline></geometry>
         {_material((0.9, 0.1, 0.1), alpha=0.15)}<cast_shadows>false</cast_shadows></visual></link>
     </model>""")
@@ -425,6 +494,8 @@ def world_sdf(air: Airspace, building_geometry: str = "polyline", road_width_m: 
         physics = (f'    <physics name="4ms" type="ignored"><max_step_size>0.004</max_step_size>'
                    f'<real_time_factor>{real_time_factor:g}</real_time_factor></physics>\n')
     systems = "".join(_gz_system(n) for n in (PX4_GZ_SYSTEMS if px4 else VIEW_GZ_SYSTEMS))
+    if wind and px4:
+        systems += wind_xml(wind)
     return f"""<?xml version="1.0"?>
 <!-- Generated by swarm_sim.osm from {escape(air.name)} (origin {air.origin['lat']:.6f}, {air.origin['lon']:.6f}). Do not edit. -->
 <sdf version="1.9">
@@ -439,7 +510,7 @@ def world_sdf(air: Airspace, building_geometry: str = "polyline", road_width_m: 
       <diffuse>0.85 0.85 0.8 1</diffuse><specular>0.2 0.2 0.2 1</specular><direction>-0.4 0.25 -0.9</direction></light>
     <model name="ground"><static>true</static><pose>{_pose(cx, cy, 0)}</pose>
       <link name="link">
-        <visual name="v"><geometry><plane><normal>0 0 1</normal><size>{size:.1f} {size:.1f}</size></plane></geometry>{_material((0.42, 0.5, 0.35))}</visual>
+        <visual name="v"><geometry><plane><normal>0 0 1</normal><size>{size:.1f} {size:.1f}</size></plane></geometry>{_ground_material(imagery)}</visual>
         <collision name="c"><geometry><plane><normal>0 0 1</normal><size>{size:.1f} {size:.1f}</size></plane></geometry></collision>
       </link>
     </model>{''.join(parts)}
@@ -462,20 +533,81 @@ OVERPASS_QUERY = """[out:xml][timeout:120];
 out body;"""
 
 
-def fetch_overpass(bbox: tuple[float, float, float, float], out: Path,
-                   url: str = "https://overpass-api.de/api/interpreter") -> Path:
-    """Download an extract for (south, west, north, east). Keep areas small (a few km²)."""
+OVERPASS_MIRRORS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+)
+OSM_MAP_API = "https://api.openstreetmap.org/api/0.6/map"   # last resort: plain bbox download, capped at 50,000 nodes
+
+
+def _reply_text(xml: str) -> str:
+    """The readable part of an error page: tags and <head> removed, whitespace collapsed."""
+    body = re.sub(r"(?is)<head>.*?</head>|<!DOCTYPE[^>]*>|<\?xml[^>]*\?>", " ", xml)
+    return " ".join(re.sub(r"<[^>]+>", " ", body).split())[:400]
+
+
+def fetch_overpass(bbox: tuple[float, float, float, float], out: Path, url: str | None = None,
+                   retries: int = 3) -> Path:
+    """Download an extract for (south, west, north, east). Keep areas small (a few km²).
+
+    Tries `url` (or the OVERPASS_URL environment variable) first, then public Overpass mirrors, waiting and
+    retrying a server that says it is busy; as a last resort it uses the OpenStreetMap bbox API. If every
+    source fails, the readable part of each reply is shown.
+    """
+    import os
+    import time
+
     import requests
     s, w, n, e = bbox
     q = OVERPASS_QUERY.format(s=s, w=w, n=n, e=e)
-    r = requests.post(url, data={"data": q}, timeout=180)
-    r.raise_for_status()
-    xml = r.text
-    if "<bounds" not in xml:   # Overpass omits <bounds>; add it so the origin is the bbox centre
-        i = xml.find("<osm")
-        j = xml.find(">", i)
-        if i < 0 or j < 0:
-            raise ValueError("Overpass reply is not OSM XML")
-        xml = xml[:j + 1] + f'\n  <bounds minlat="{s}" minlon="{w}" maxlat="{n}" maxlon="{e}"/>' + xml[j + 1:]
-    Path(out).write_text(xml)
-    return Path(out)
+    first = url or os.environ.get("OVERPASS_URL")
+    urls = ([first] if first else []) + [u for u in OVERPASS_MIRRORS if u != first]
+    headers = {"User-Agent": "swarm-utm/0.1 (research simulator; https://github.com/sp-squared/swarm-utm)",
+               "Accept": "application/osm3s+xml, application/xml, text/xml"}
+    problems: list[str] = []
+
+    def text(r) -> str:
+        return r.content.decode("utf-8", errors="replace")   # OSM data is UTF-8; never trust requests' charset guess
+
+    def good(r) -> bool:
+        t = text(r)
+        return r.status_code == 200 and "<osm" in t and "runtime error" not in t[-2000:]
+
+    def save(r, src: str) -> Path:
+        xml = text(r)
+        if "<bounds" not in xml:      # Overpass omits <bounds>; add it so the origin is the bbox centre
+            i = xml.find("<osm")
+            j = xml.find(">", i)
+            xml = xml[:j + 1] + f'\n  <bounds minlat="{s}" minlon="{w}" maxlat="{n}" maxlon="{e}"/>' + xml[j + 1:]
+        Path(out).write_text(xml, encoding="utf-8")   # the default on Windows is cp1252, which breaks accented names
+        print(f"fetched {len(xml) // 1024} KB from {src}")
+        return Path(out)
+
+    busy = re.compile(r"busy|timed out|time-out|timeout|too many|capacity|queue|rate", re.I)
+    for u in urls:
+        for attempt in range(retries):
+            try:
+                r = requests.post(u, data={"data": q}, headers=headers, timeout=180)
+            except requests.RequestException as ex:
+                problems.append(f"{u}: {type(ex).__name__}: {ex}")
+                break                                   # unreachable: next mirror
+            if good(r):
+                return save(r, u)
+            text_ = _reply_text(text(r))
+            problems.append(f"{u}: HTTP {r.status_code}: {text_}")
+            if (r.status_code in (429, 502, 503, 504) or busy.search(text_)) and attempt + 1 < retries:
+                wait = 10 * (attempt + 1)
+                print(f"{u} is busy; waiting {wait} s ({attempt + 1}/{retries - 1})")
+                time.sleep(wait)
+                continue
+            break
+    try:
+        r = requests.get(OSM_MAP_API, params={"bbox": f"{w},{s},{e},{n}"}, headers=headers, timeout=180)
+        if good(r):
+            return save(r, OSM_MAP_API)
+        problems.append(f"{OSM_MAP_API}: HTTP {r.status_code}: {_reply_text(text(r))}")
+    except requests.RequestException as ex:
+        problems.append(f"{OSM_MAP_API}: {type(ex).__name__}: {ex}")
+    raise ValueError("No source returned OSM XML:\n  " + "\n  ".join(problems))

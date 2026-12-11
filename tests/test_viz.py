@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 from swarm_sim.gz.live import GzLiveTap, VersionStream, decode, encode  # noqa: E402
 from swarm_sim.gz.models import (camera_rig_sdf, drone_marker_sdf, follow_pose, look_at,  # noqa: E402
                                  overview_pose, rpy_to_quat)
-from swarm_sim.gz.record import ffmpeg_cmd, image_rgb  # noqa: E402
+from swarm_sim.gz.record import ffmpeg_cmd, image_rgb, png_rgb  # noqa: E402
 from swarm_sim.gz.transport import parse_clock_text  # noqa: E402
 from swarm_sim.gz.view import PARK_Z, GzView, RecordingClient, ViewOptions, frame_markers  # noqa: E402
 from swarm_sim.osm import PX4_GZ_SYSTEMS, Airspace, Building, Hub, NoFly, world_sdf  # noqa: E402
@@ -313,6 +313,67 @@ def test_image_rgb_strips_row_padding():
     assert cmd[cmd.index("-s") + 1] == "640x360" and cmd[-1] == "o.mp4"
 
 
+def test_px4_world_wind_is_off_by_default_and_blows_toward_the_right_side(tiny_air):
+    calm = world_sdf(tiny_air, px4=True)
+    assert "wind" not in calm.lower()
+    # a wind FROM the west (270 deg) blows toward the east: +x in the ENU world frame
+    root = ET.fromstring(world_sdf(tiny_air, px4=True, wind={"speed": 8.0, "from_deg": 270.0, "gust": 0.3, "scale": 2.0}))
+    world = root.find("world")
+    plugs = [pl for pl in world.findall("plugin") if "WindEffects" in pl.get("name")]
+    assert len(plugs) == 1 and plugs[0].get("filename") == "gz-sim-wind-effects-system"
+    assert float(plugs[0].findtext("force_approximation_scaling_factor")) == 2.0
+    assert float(plugs[0].findtext("horizontal/magnitude/sin/amplitude_percent")) == 0.3
+    ve, vn, vz = (float(v) for v in world.findtext("wind/linear_velocity").split())
+    assert ve == pytest.approx(8.0, abs=1e-3) and vn == pytest.approx(0.0, abs=1e-3) and vz == 0.0
+    # from the north (0 deg): toward the south
+    north = ET.fromstring(world_sdf(tiny_air, px4=True, wind={"speed": 5.0, "from_deg": 0.0})).find("world")
+    ve, vn, _ = (float(v) for v in north.findtext("wind/linear_velocity").split())
+    assert ve == pytest.approx(0.0, abs=1e-3) and vn == pytest.approx(-5.0, abs=1e-3)
+    # the viewing world ignores wind
+    assert "wind" not in world_sdf(tiny_air, wind={"speed": 8.0}).lower()
+
+
+def test_world_sdf_with_imagery(tiny_air, tmp_path):
+    img = tmp_path / "ground.png"
+    img.write_bytes(png_rgb(2, 2, bytes(12)))
+    plain = ET.fromstring(world_sdf(tiny_air)).find("world")
+    tex = ET.fromstring(world_sdf(tiny_air, imagery=img)).find("world")
+    ground = tex.find("model[@name='ground']")
+    assert ground.find(".//albedo_map").text == img.resolve().as_uri()
+    assert plain.find("model[@name='ground']").find(".//albedo_map") is None
+    assert tex.find("model[@name='roads']") is None                  # the photo shows the streets
+
+
+def test_imagery_path_and_extent(tiny_air, tmp_path):
+    from swarm_sim.osm import ground_extent, imagery_path
+    assert imagery_path("x", tmp_path) is None
+    (tmp_path / "x" / "imagery").mkdir(parents=True)
+    (tmp_path / "x/imagery/ground.png").write_bytes(b"x")
+    assert imagery_path("x", tmp_path) == tmp_path / "x/imagery/ground.png"
+    cx, cy, size = ground_extent(tiny_air)
+    xmin, ymin, xmax, ymax = tiny_air.bounds
+    assert size == max(xmax - xmin, ymax - ymin) + 400 and (cx, cy) == ((xmin + xmax) / 2, (ymin + ymax) / 2)
+
+
+def test_png_rgb_roundtrip():
+    import io
+    import zlib as _z
+    w, h = 4, 3
+    rgb = bytes((i * 7) % 256 for i in range(w * h * 3))
+    png = png_rgb(w, h, rgb)
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and png.endswith(b"IEND\xaeB`\x82")
+    pos, idat = 8, b""
+    while pos < len(png):                              # walk the chunks, check each CRC
+        n = int.from_bytes(png[pos:pos + 4], "big")
+        tag, body = png[pos + 4:pos + 8], png[pos + 8:pos + 8 + n]
+        assert int.from_bytes(png[pos + 8 + n:pos + 12 + n], "big") == _z.crc32(tag + body)
+        idat += body if tag == b"IDAT" else b""
+        pos += 12 + n
+    raw = _z.decompress(idat)
+    rows = [raw[r * (1 + w * 3) + 1:(r + 1) * (1 + w * 3)] for r in range(h)]
+    assert io.BytesIO(b"".join(rows)).read() == rgb
+
+
 def test_parse_clock_text():
     text = """header {
   stamp { sec: 3 }
@@ -348,8 +409,9 @@ def test_pad_free():
 def test_instance_env_and_px4_paths(tmp_path):
     from swarm_sim.gz.launch import px4_gz_env, server_cmd
     env = px4_gz_env(tmp_path)
-    assert env["PX4_GZ_MODELS"].endswith("Tools/simulation/gz/models")
-    assert env["GZ_SIM_SYSTEM_PLUGIN_PATH"].endswith("build/px4_sitl_default/src/modules/simulation/gz_plugins")
+    assert Path(env["PX4_GZ_MODELS"]).parts[-4:] == ("Tools", "simulation", "gz", "models")
+    assert Path(env["GZ_SIM_SYSTEM_PLUGIN_PATH"]).parts[-6:] == (
+        "build", "px4_sitl_default", "src", "modules", "simulation", "gz_plugins")
     assert "GZ_SIM_SERVER_CONFIG_PATH" not in env
     e = instance_env(2, (10.0, -4.5, 0.2), "gz_x500", 1.5, env)
     assert e["PX4_GZ_MODEL_POSE"] == "10.000,-4.500,0.200" and e["PX4_GZ_STANDALONE"] == "1"
@@ -589,7 +651,12 @@ def test_paced_plant_holds_sim_to_pace():
 
 
 def test_live_demo_script_parses():
-    r = subprocess.run(["bash", "-n", str(ROOT / "scripts/live_demo.sh")], capture_output=True, text=True)
+    if shutil.which("bash") is None:
+        pytest.skip("bash not available")
+    # POSIX-style path: WSL bash cannot open a native Windows path with backslashes
+    r = subprocess.run(["bash", "-n", (ROOT / "scripts/live_demo.sh").as_posix()], capture_output=True, text=True)
+    if r.returncode == 127 and os.name == "nt":
+        pytest.skip("bash on Windows cannot open this path (use WSL or Docker)")
     assert r.returncode == 0, r.stderr
 
 

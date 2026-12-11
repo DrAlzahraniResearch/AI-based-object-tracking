@@ -221,6 +221,123 @@ slack on the rest of the plan) added 2-8 % throughput at x5 in a one-seed trial 
 without a reservation when none exists within the ground-delay limit (`reserve_fallback`) is kept as an
 option, not the default: it recovers throughput but brings back flights that can go contingent.
 
+## Vision sensing (from the detection benchmark)
+
+**S50. The camera model is parameterised by measured numbers, not fitted ones.**
+`swarm_sim/sensing.py` turns `docs/results/detect.md` into a neighbour model for ORCA
+(`--sensing vision`): frame rate and end-to-end latency come from the measured yolo26n row
+(default INT8 — same latency as FP32, thermally stable over 10 min), per-frame detection
+probability is the measured zero-shot recall binned by apparent target size (pixel area, mapped
+to range through a 640 px reference camera of configurable FOV), and tracks follow a
+ByteTrack-style confirm/coast. A camera cannot read Remote ID, so vision targets get no priority
+and no stall state: 50/50 ORCA share, never right of way. The low-altitude and terminal-area
+target exclusions match the broadcast model, so hub sequencing (milestone 5) is unaffected.
+The broadcast default is unchanged and reproduces earlier milestones bit for bit. The twin's
+prediction rollouts fork the fleet but not the sensor state, so vision sensing is Tier A only for
+now. (The step-3 mixed-perception work refined this: see S51.)
+
+## Non-cooperative intruders and mixed perception
+
+**S51. Cooperation and control are the same flag; Remote ID and the camera are separate
+channels.** A mission is `cooperative` (default) or not (`generate_intruders`: straight boundary-
+to-boundary crossings at a random cruise altitude, Poisson-released, route still clearing
+buildings and no-fly zones — uncooperative, not suicidal). A non-cooperative vehicle runs no DAA
+and avoids nobody (`cooperative` in the policy ctx removes it from the controlled set), broadcasts
+no Remote ID (invisible to the broadcast neighbour model), and files no intent (appended after
+scheduling; excluded from intents.json, conformance and strategic-conflict metrics; LoS events
+involving one are tagged `intruder`). Perception in `OrcaPolicy` is then per target and per
+channel: with `broadcast_rid` (default), cooperative targets arrive as perfect Remote ID truth
+and only non-cooperative ones come through the camera; `broadcast_rid: false` models a world
+without Remote ID, where everything is camera-tracked. Two camera-target rules follow from the
+physics: the avoidance share is 50/50 only against a cooperative (reciprocating) target — an
+intruder takes none of the avoidance, so the controlled vehicle takes it all — and the default
+camera system is a 360 deg array (`coverage_deg`), because a body-fixed forward camera loses the
+threat exactly when the vehicle dodges sideways (observed in testing: the track dropped mid-dodge
+and the pair collided). Findings from the first intruder sweep (mini_town, seed 1, 120 intruders/h,
+x1 demand): 8 of 9 en-route LoS involve intruders; 5 of those are intruder-intruder pairs, which
+nothing in the fleet can prevent; and the coop-intruder events are insensitive even to a
+near-perfect detector (recall 0.5-0.9), because the encounters happen during the delivery's final
+descent, where the vertical profile is fixed and the 15 m conformance corridor caps the lateral
+dodge — horizontal ORCA cannot protect a descending vehicle. Camera DAA needs a
+descend-only-when-clear rule or a vertical dimension before it can help there; that is step 4.
+
+**S52. Descend-only-when-clear, with transit when it is too late.**
+`OrcaParams.descend_inhibit` (default false, so milestone runs reproduce) holds altitude on a
+descending leg while a perceived threat is predicted to conflict with the descent column
+(horizontally inside h_sep + h_margin of the leg, vertically inside v_sep + v_margin of the
+planned altitude band, over the descent time plus 10 s lookahead). The hold is bounded by
+`inhibit_max_s` (120 s), then the vehicle descends anyway (`descent_forced`), the hub sequencer's
+land-anyway trade. The first version made things *worse*: a late camera detection fires the hold
+after the vehicle has already entered the threat's vertical band, and freezing there prolongs the
+loss of separation that descending through would have ended sooner — in the mini_town sweep two
+events went from 6.4 m / 16.6 m minimum distance with broadcast to 6.0 / 7.1 with the naive hold.
+So the rule only holds when the vehicle is still outside the threat's band; inside it, it transits
+(`descent_transit`) and ORCA dodges horizontally. With that fix, vision + inhibit is never worse
+than broadcast on the seed-1 sweep and improves the two fixable events (16.6 -> 19.0 m, 17.0 ->
+19.9 m), but the five coop-intruder events still count as LoS: detection comes too late (zero-shot
+recall) or the threat already sits inside the cruise band, where holding is LoS too. The cost side:
+every hold and dodge is nonconformance by construction (rate 0.997 vs 1.0 broadcast), and the
+tuned-recall what-if *adds* an event by provoking a dodge into a third party — more avoidance is
+not fewer conflicts. The vertical dimension followed in step 5 (S54): it widens passes but does
+not move counts, so detection range remains the open lever.
+
+**S54. Vertical escape — against camera-tracked intruders only — widens passes but does not
+prevent them.** `OrcaParams.vertical_escape` (default false, so milestone runs reproduce) adds
+the deferred vertical dimension from S52: when a perceived conflict is horizontally unfixable
+(predicted miss under h_sep + h_margin over `tau_s`, capped by the conformance corridor) and the
+predicted vertical gap stays under v_sep + v_margin, the vehicle climbs or descends
+`escape_clear_m` (13 m) away from the threat's dz, holds that altitude until the conflict clears,
+and resumes its route. A candidate level is vetoed by any perceived traffic within
+r + escape_margin (45 m) sitting in its band, by the ceiling, or when descending by
+max(escape_floor 25 m, building top + 13 m); both vetoed is counted as `escape_blocked` and
+horizontal ORCA alone carries the avoidance. Conflicts count only against NON-COOPERATIVE
+perceived threats (camera tracks, ghosts included) — a measured decision, not a precaution. The
+first version fired against cooperative conflicts too, and the sweep showed the harm: 57 escape
+activations per run at 0 intruders/h dragging vehicles off their intent boxes (seed-1 conformance
+1.00 -> 0.94), inhibit counters 4x higher, and coop-intruder events 3.2 -> 3.6 at 120/h broadcast
+(escape maneuvers moved cooperative traffic into intruder encounters). The mechanism is reciprocal
+escape: a cooperative pair escapes away from each other, doubling the displacement and undoing the
+scheduler's strategic separation (a climbing and a descending vehicle both escape-climbing past
+each other at 27.6 m horizontal). Restricted to intruders, every broadcast row reproduces the
+escape-off table bit-for-bit (escapes = 0) and conformance is back to 1.00, while the escape fires
+16.6 (vision) to 58.2 (tuned) times per run at 120 intruders/h. What it buys: coop-intruder
+minimum distance 10.0 -> 11.4 m vision, 9.3 -> 13.0 m tuned (worst seed 3.7 -> 7.5). What it does
+not buy: counts — 2.6 -> 2.8 vision, 3.2 -> 3.2 tuned, both inside noise. The residual counts are
+bounded by detection range and confirmation time and by blocked vetoes (both candidate levels
+busy 4.6 times per run vision, 13.4 tuned), not by maneuverability — the S52 ordering inverts:
+detection range, not the vertical dimension, is the next lever. (One correction surfaced on the
+way: the coop-coop LoS events on seeds 1 and 3 exist in the escape-off runs as well — identical
+seeded missions — the earlier table simply never aggregated them.)
+
+**S55. Detection range and confirmation time are not the lever: perfect detection buys nothing.** S54
+left detection range as the next lever; `scripts/sweep_detection.py` tests it (35 cells x 6 paired seeds,
+120 intruders/h, ORCA + descend_inhibit + vertical_escape, `docs/results/detection_sweep.md`). Two bounds
+bracket the camera: **blind** (detects nothing) and **oracle** (every intruder within 250 m detected every
+frame, 50 ms latency, confirmed at once). Coop-intruder events per run: blind 2.83, baseline camera 2.33,
+oracle 2.67; paired oracle - blind -0.17 [-0.60, +0.26] — across six seeds perfect sensing removes one event
+in total. All 20 zero-shot camera cells (R16 8-160 m x confirm 1-5) lie between 2.17 and 2.83 and every
+paired interval against the baseline spans 0; tuned recall adds escape maneuvers (60-88 per run against 16)
+and no fewer events. The reason is in the events themselves (`scripts/event_warning.py` on the oracle cell):
+all 16 had at least 11.5 s of warning between the intruder coming within 250 m and the loss of separation
+(median 19.8 s), and in 7 of 16 the cooperative vehicle was moving under 5 m/s horizontally (climbing,
+descending or holding, where the corridor-capped dodge has no authority). The limit is the avoidance
+envelope, not perception: horizontal authority inside the conformance corridor, vehicles that cannot move
+sideways, and a scheduler that never sees intruders. These are hypotheses for the next experiment, not
+results. What the confirmation window does cost is nuisance maneuvering: with 0.05 ghosts per frame,
+confirm = 1 produces 872 escapes per run (457 blocked) against 23 at confirm = 2, with the event count
+unchanged.
+
+Two corrections on the way, both worth remembering. (1) Plain `broadcast` sensing is not an upper bound:
+intruders have no Remote ID and `orca.py` builds its neighbour tree from cooperative vehicles only, so
+broadcast and blind are identical for intruders (2.83 events, 12.2 m minimum distance, both); the oracle cell
+is the real bound. (2) `hfov_deg` is not a range knob: the recall table is one constant (8 %) for every
+target under 16 px, so R16 only moves where the larger-size bins begin and the effective detection range is
+`max_range_m` (median intruder confirmation at 130-165 m for confirm 1-3 whatever R16 is). A track also
+confirms after `confirm_frames` total detections before it is dropped, not consecutive ones as the
+`VisionParams` comment says; left unchanged because it would move the milestone results. Power: about 2.7
+events per run over 6 seeds gives paired intervals of roughly ±0.9, so only effects above about one event per
+run (35 %) are excluded; one world, one intruder rate.
+
 ## Milestone 6: Gazebo and visualization
 
 **S45. Gazebo Harmonic on Ubuntu 24.04 for Tier B, not Jetty.** PX4 v1.16.2's `px4-rc.gzsim` requires gz-sim >= 8

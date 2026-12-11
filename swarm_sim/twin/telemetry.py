@@ -32,10 +32,11 @@ class Telemetry:
     t: float                      # time the sample was taken (vehicle clock = sim clock)
     pos: np.ndarray               # ENU m (estimate from the autopilot, i.e. noisy)
     vel: np.ndarray               # ENU m/s
-    state: str                    # waiting | flying | landed | cancelled
+    state: str                    # waiting | flying | landed | cancelled | lost
     wp_idx: int                   # active waypoint of the current route (mission progress)
     hold_until: float             # end of the current hold, -1 if not holding
     route_ver: int = 1            # route version the progress fields refer to (1 = as dispatched, +1 per replan)
+    lean: np.ndarray | None = None  # unit thrust direction, ENU (the autopilot's attitude, PX4 plants only): for drawing
 
 
 class Plant:
@@ -149,7 +150,8 @@ class PacedPlant:
 
     def __init__(self, plant: Plant, pace: float, sleep=time.sleep, clock=time.monotonic):
         self.plant, self.pace, self._sleep, self._clock = plant, float(pace), sleep, clock
-        self._w0 = self._t0 = None
+        self._w0: float | None = None
+        self._t0: float | None = None
 
     def __getattr__(self, name):
         return getattr(self.plant, name)
@@ -157,7 +159,7 @@ class PacedPlant:
     def advance(self) -> bool:
         alive = self.plant.advance()
         t = self.plant.now()
-        if self._w0 is None:
+        if self._w0 is None or self._t0 is None:
             self._w0, self._t0 = self._clock(), t
         ahead = (t - self._t0) / self.pace - (self._clock() - self._w0)
         if ahead > 0:

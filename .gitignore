@@ -9,9 +9,13 @@ rosbags/
 *.pth
 *.onnx
 *.engine
+*.trt
+*.calib
 weights/
 runs/
 runs_twin/
+runs_detect/
+/gis/
 *.rrd
 detection_cache/
 outputs/
@@ -27,6 +31,7 @@ log/
 __pycache__/
 *.py[cod]
 .venv/
+.venv-detect/
 venv/
 *.egg-info/
 .pytest_cache/

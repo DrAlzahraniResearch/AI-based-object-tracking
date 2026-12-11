@@ -91,9 +91,33 @@ bash scripts/twin_demo.sh                             # the milestone-4.5 matrix
 The scenario knobs (plant speed limit, noise, latency, faults; PX4 vehicles and speed factor) are in
 `configs/twin.yaml`.
 
+## Disturbances in the PX4/Gazebo plant
+
+Both options act on the autopilot's plant, so the twin must notice them from telemetry alone.
+
+```
+# steady 8 m/s wind from the west with 20 % gusts (Gazebo WindEffects, `swarm_sim.osm.wind_xml`)
+python3 scripts/run_twin.py --world data/worlds/<city> --plant px4gz --missions 3 --verified --wind 8 --wind-from 270 --tag wind8
+# vehicle 1 is capped to 6 m/s at plant time 100 s (a degraded motor or battery; MPC_XY_VEL_MAX)
+python3 scripts/run_twin.py ... --fault slow:1:100:6 --tag slow1
+# vehicle 1 loses motor 1 at 120 s (PX4 failure injection; a quadrotor will normally be lost)
+python3 scripts/run_twin.py ... --fault motor_off:1:120 --tag motor1
+```
+
+`--wind-gust`, `--wind-scale` and the `plant_px4_gz.wind` / `plant_px4_gz.faults` keys in `configs/twin.yaml` give finer
+control. The run's `report.json` records what was applied under `disturbances` (including faults that were refused or
+never fired). Gazebo pushes only links whose model sets `<enable_wind>` and PX4's x500 does not, so a wind run
+first copies the x500 models into the work directory with the flag added (PX4's files are untouched). A wind run should
+always be compared with a calm run of the same flights. `motor_off` is accepted by PX4 v1.16.2 but has no effect in
+its Gazebo bridge (the run stays calm; `disturbances.faults` still says `ok`), so only `slow` is a working fault there.
+
+PX4 holds the commanded velocity, so a steady wind is absorbed by leaning into it and tracking stays perfect until the
+controller saturates. `report.json` therefore also carries `plant_truth.tilt_deg` (median, 95th percentile and
+maximum tilt per vehicle): compare it with a calm run of the same flights to see whether the wind acts.
+
 ## Results and limits
 
-Results: `docs/results_milestone4_5.md`. Known limits:
+Results: `docs/results/milestone4_5.md`. Known limits:
 
 * The twin is of PX4-in-SIH traffic, not of real aircraft (no wind, no GNSS degradation, no comms loss).
 * Calibration targets steady mid-leg speed. For PX4, which keeps accelerating along a leg, it hunts
@@ -103,3 +127,25 @@ Results: `docs/results_milestone4_5.md`. Known limits:
 * Replanning only adds airborne holds. Rerouting and layer changes in the air come with hub
   sequencing (step 7) and the better scheduler.
 * Prediction is checked every 10 s over 60 s. A conflict that develops in under 10 s is ORCA's job.
+
+### Lost vehicles
+
+If PX4 disarms a vehicle while it is at any height before its final approach (or more than 3 m above its pad during the landing) (a failsafe, a lost motor), the PX4 plant
+reports it `lost`: a terminal state, like `landed`. The twin withdraws its intents (versions are closed), drops it
+from the conformance monitor and carries on with the others, and the run no longer waits for it. Lost vehicles are
+listed in `report.json` under `lost` and `plant_truth.lost`, and the plant logs a `LOST` line.
+
+A vehicle that PX4 disarms on its pad before it has ever left the ground (PX4 auto-disarms a vehicle that waits too
+long to take off) is re-armed, up to three times, rather than reported lost.
+
+Each vehicle logs a status line every 30 s of plant time (phase, waypoint, height, armed, in-air) and every MAVSDK
+call in the flight loop has a time-out, so a vehicle that PX4 has stopped answering shows up in the console instead of
+freezing the run. A vehicle waiting for PX4 to report it armable logs why every 15 s.
+
+A released vehicle that PX4 never reports armed within 30 s, or that is armed but still below 2 m 90 s after its
+release time, is also reported lost ("never armed", "did not take off"): without this the plant counts it as flying
+until the run's time limit.
+
+PX4 telemetry samples in `twin_log` also carry `lean` (unit thrust direction, ENU) from the autopilot's attitude, for the
+Cesium viewer. Runs made before this change lack it.
+

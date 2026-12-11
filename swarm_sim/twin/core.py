@@ -105,16 +105,17 @@ class DigitalTwin:
         self.predictor = Predictor(air, sp, policy_factory, tp)
         self.log, self.echo = log, echo
         self.routes: dict[int, Mission] = {}
-        self.status: dict[int, str] = {}          # waiting | flying | landed | cancelled
+        self.status: dict[int, str] = {}          # waiting | flying | landed | cancelled | lost
         self.decisions: list = []
         self.replans: list = []
         self.alerts: list = []
+        self.lost: list = []                      # vehicles the plant lost (terminal, withdrawn)
         self.intent_versions: list = []           # every registered plan version, for the offline audit
         self.last_replan: dict[int, float] = {}
         self.leg_start: dict[int, tuple] = {}     # vid -> (wp_idx, t) of the leg in progress
         self.legs: list = []                      # completed legs: measured vs planned durations
         self.predictions: list = []
-        self.pos_err = defaultdict(list)          # horizon -> errors (m)
+        self.pos_err: defaultdict = defaultdict(list)          # horizon -> errors (m)
         self.pending_checks: list = []            # (due_t, horizon, {vid: predicted pos})
         self.t_last = {"cal": 0.0, "pred": -1e9, "prune": 0.0, "log": -1e9}
         self.caps: dict[int, float] = {}         # per-vehicle speed caps the twin has measured (degraded vehicles)
@@ -157,6 +158,8 @@ class DigitalTwin:
             frame.append({"vid": z.vid, "t": round(z.t, 3), "pos": [round(float(v), 3) for v in z.pos],
                           "vel": [round(float(v), 3) for v in z.vel], "state": z.state, "wp_idx": z.wp_idx,
                           "hold_until": round(z.hold_until, 2), "route_ver": z.route_ver})
+            if z.lean is not None:
+                frame[-1]["lean"] = [round(float(v), 3) for v in z.lean]
             if z.state == "flying" and self.status.get(z.vid) == "waiting":
                 self.status[z.vid] = "flying"
             if (z.state == "flying" and z.vid in self.routes and z.vid not in self.liftoff
@@ -165,8 +168,13 @@ class DigitalTwin:
                 # altitude on the pad wanders by ~0.5 m, so a lower threshold measures noise)
                 self.liftoff[z.vid] = round(z.t - self.routes[z.vid].release_t - LIFTOFF_PROBE_M / self.vp_plan.v_up_max, 2)
             self._legs(z)
-            if z.state == "landed" and self.status.get(z.vid) != "landed":
-                self.status[z.vid] = "landed"
+            if z.state == "lost" and self.status.get(z.vid) != "lost":
+                self.lost.append({"vid": z.vid, "t": round(now, 2), "pos": [round(float(v), 1) for v in z.pos],
+                                  "wp_idx": z.wp_idx})
+                self.echo(f"  t={now:7.1f}  vehicle {z.vid} LOST at wp {z.wp_idx}: withdrawn from the schedule")
+                self._emit("/twin/lost", now, self.lost[-1])
+            if z.state in ("landed", "lost") and self.status.get(z.vid) not in ("landed", "lost"):
+                self.status[z.vid] = z.state
                 self.monitor.drop(z.vid)
                 self.sched.withdraw(z.vid)
                 for v in self.intent_versions:
@@ -483,13 +491,13 @@ class DigitalTwin:
         final = {}
         for d in self.decisions:                  # a moved departure has a second decision: count the last one
             final[d["mission"]] = d
-        st = defaultdict(int)
+        st: defaultdict = defaultdict(int)
         for d in final.values():
             st[d["status"]] += 1
         st["rescheduled"] = sum(1 for d in self.decisions if d.get("rescheduled"))
         if not st["rescheduled"]:
             del st["rescheduled"]
-        rp = defaultdict(int)
+        rp: defaultdict = defaultdict(int)
         for r in self.replans:
             rp[r["status"]] += 1
         legs = {}
@@ -506,7 +514,7 @@ class DigitalTwin:
         return {
             "plant": self.plant.name, "sim_s": round(sim_s, 1), "wall_s": round(wall, 1),
             "realtime_factor": round(sim_s / wall, 2) if wall > 0 else None,
-            "requests": len(self.requests), "decisions": dict(st),
+            "requests": len(self.requests), "decisions": dict(st), "lost": self.lost,
             "conformance": self.monitor.summary(),
             "alerts": {"nonconforming": sum(a["event"] == "nonconforming" for a in self.alerts),
                        "landing_overrun": sum(a.get("event_detail") == "landing_overrun" for a in self.alerts),
@@ -545,7 +553,7 @@ def score_los_predictions(predictions: list, events: list, match_s: float = 15.0
         issued = [p["t"] for p in predictions if p["t"] <= e["t_start"] and any(
             key(x["a"], x["b"]) == pair and abs(x["t_onset"] - e["t_start"]) <= match_s for x in p["los"])]
         leads.append(e["t_start"] - min(issued) if issued else None)
-    clusters = []
+    clusters: list = []
     for p in predictions:
         for x in p["los"]:
             pair = key(x["a"], x["b"])
