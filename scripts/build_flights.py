@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 import _bootstrap  # noqa: F401
 from _bootstrap import ROOT, load_yaml
